@@ -1,0 +1,26 @@
+# ============================================================================
+# PersistentVolumeClaim：用户上传图片持久化存储
+#
+# 使用 K3s 内置的 local-path StorageClass，数据存储在节点本地磁盘
+# 默认路径：/var/lib/rancher/k3s/storage/
+#
+# ⚠️ local-path 限制：
+#   - accessModes 只支持 ReadWriteOnce（单节点读写）
+#   - Pod 只能调度到数据所在节点（单节点集群无影响）
+#   - 节点磁盘故障数据会丢失，生产环境建议定期备份 /var/images 到对象存储
+#
+# 查看 PVC 状态：kubectl get pvc -n production
+# 查看实际数据路径：kubectl describe pvc images-pvc -n production
+# ============================================================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: images-pvc
+  namespace: production
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 20Gi

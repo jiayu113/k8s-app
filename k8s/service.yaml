@@ -1,0 +1,39 @@
+# ============================================================================
+# Service 说明：
+# ClusterIP 类型，只在集群内部可访问，外部流量通过 Ingress 进入
+# 请求链路：Traefik Ingress → frontend-service → Nginx → java-backend-service → Spring Boot
+# ============================================================================
+
+# 后端 Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: java-backend-service
+  namespace: production
+spec:
+  selector:
+    app: java-backend
+  ports:
+    - name: http
+      port: 8088        # Nginx proxy_pass 使用的端口
+      targetPort: 8088  # ⚠️ 后端实际运行端口 8088，原 yaml 写的 19002 是错误的
+                        # targetPort 写错会导致 Nginx 转发失败，前端请求返回 502
+      protocol: TCP
+  type: ClusterIP
+
+---
+# 前端 Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend-service
+  namespace: production
+spec:
+  selector:
+    app: frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+  type: ClusterIP

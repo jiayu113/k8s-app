@@ -1,0 +1,74 @@
+# ============================================================================
+# ConfigMap：存放 application-prod.yml 配置文件
+#
+# 挂载位置：/app/config/application-prod.yml（见 deployment-backend.yaml）
+# Spring Boot 启动参数需加：--spring.config.additional-location=file:/app/config/
+#
+# ⚠️ 注意事项：
+#   1. ENC(<ENCRYPTED_VALUE>) 加密字符串必须完整，截断会导致启动时 Could not bind properties 报错
+#   2. JASYPT_PASSWORD 主密钥通过 Secret 环境变量注入，不在此文件中
+#   3. 微信支付证书路径 /opt/server/cert/ 对应 wechat-cert Secret 的挂载路径
+# ============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: production
+data:
+  application-prod.yml: |
+    jasypt:
+      encryptor:
+        password: ${JASYPT_PASSWORD}
+
+    jwt:
+      secret: ENC(<ENCRYPTED_VALUE>)
+
+    spring:
+      datasource:
+        dynamic:
+          datasource:
+            app:
+              url: jdbc:mysql://<YOUR_MYSQL_HOST>:3306/<YOUR_APP_DB_NAME>
+              username: <YOUR_DB_USERNAME>
+              password: ENC(<ENCRYPTED_VALUE>)
+            <YOUR_FS_DB_NAME>:
+              url: jdbc:mysql://<YOUR_MYSQL_HOST>:3306/<YOUR_FS_DB_NAME>
+              username: <YOUR_DB_USERNAME>
+              password: ENC(<ENCRYPTED_VALUE>)
+
+    mqtt:
+      host: <YOUR_DOMAIN>
+      port: 8883
+      schema: ssl
+      username: <YOUR_MQTT_USERNAME>
+      password: <YOUR_MQTT_PASSWORD>
+      # ⚠️ client ID 当前为固定值，多副本时 Pod 互相踢掉连接
+      # 修复方案：在 MQTTConfig.java 中读取 POD_IP 环境变量并拼入 client ID
+
+    sip:
+      ip: <YOUR_MYSQL_HOST>
+      port: 5060
+
+    wx:
+      appId: ENC(<ENCRYPTED_VALUE>)
+      secret: ENC(<ENCRYPTED_VALUE>)
+      mchId: <YOUR_WECHAT_MCH_ID>
+      apiV3Key: <YOUR_WECHAT_API_V3_KEY>
+      certSerialNo: <YOUR_WECHAT_CERT_SERIAL_NO>
+      privateKeyPath: /opt/server/cert/apiclient_key.pem    # wechat-cert Secret 挂载路径
+      privateCertPath: /opt/server/cert/apiclient_cert.pem
+      publicKeyId: <YOUR_WECHAT_PUBLIC_KEY_ID>
+      publicKeyPath: /opt/server/cert/pub_key.pem
+
+    tencent:
+      sms:
+        secret-id: ENC(<ENCRYPTED_VALUE>)
+        secret-key: ENC(<ENCRYPTED_VALUE>)
+
+    upload:
+      baseDir: /var/images    # 对应 images-pvc PVC 挂载路径
+
+    server:
+      port: 8088              # ⚠️ 实际运行端口，Service targetPort 必须与此一致
+      servlet:
+        context-path: /est    # ⚠️ 所有接口路径前缀，Nginx proxy_pass 路径必须含此前缀

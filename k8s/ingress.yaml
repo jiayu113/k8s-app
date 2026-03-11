@@ -1,0 +1,44 @@
+# ============================================================================
+# Ingress：配置域名路由和 TLS 证书
+#
+# K3s 内置 Traefik 作为 Ingress Controller，无需额外安装
+# 所有外部 HTTPS 请求经 Traefik 解密后转发到 frontend-service
+# 前端 Nginx 再根据路径决定是否转发到后端（见 deployment-frontend.yaml）
+#
+# TLS 证书导入命令（证书到期后重新执行）：
+#   kubectl create secret tls tls-secret \
+#     --cert=/etc/letsencrypt/live/<YOUR_DOMAIN>/fullchain.pem \
+#     --key=/etc/letsencrypt/live/<YOUR_DOMAIN>/privkey.pem \
+#     -n production
+#
+# 如需自动续期，可安装 cert-manager 并将注释改为：
+#   cert-manager.io/cluster-issuer: "letsencrypt-prod"
+# ============================================================================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app-ingress
+  namespace: production
+  annotations:
+    # ⚠️ kubernetes.io/ingress.class 已在新版本废弃，会有 Warning 提示但功能正常
+    # 消除 Warning 的方式：删除此注释，改用下方 spec.ingressClassName 字段
+    kubernetes.io/ingress.class: "traefik"
+spec:
+  # ingressClassName: traefik    # 新版本推荐写法，与上方 annotation 二选一
+  tls:
+    - hosts:
+        - <YOUR_DOMAIN>
+      secretName: tls-secret
+  rules:
+    - host: <YOUR_DOMAIN>
+      http:
+        paths:
+          # 所有请求进入前端 Nginx
+          # Nginx 内部根据路径判断是静态资源还是 API 请求（见 nginx-config ConfigMap）
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend-service
+                port:
+                  number: 80

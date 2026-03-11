@@ -1,0 +1,34 @@
+# ============================================================
+# 以下文件含敏感信息，禁止提交到 Git
+# ============================================================
+
+# 实际证书文件
+*.pem
+*.key
+*.crt
+*.p12
+
+# 包含真实配置的文件（如需本地调试，复制 env.example 修改后使用）
+.env
+.env.local
+env.local.sh
+
+# 包含真实值的 secret（防止误提交）
+k8s/secret.local.yaml
+k8s/configmap.local.yaml
+
+# 构建产物（不属于 K8s 配置仓库）
+dist/
+*.jar
+*.war
+
+# 临时文件
+*.log
+heapdump/
+*.hprof
+
+# macOS / IDE
+.DS_Store
+.idea/
+*.iml
+.vscode/

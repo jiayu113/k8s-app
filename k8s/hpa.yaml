@@ -1,0 +1,136 @@
+# ============================================================================
+# HPA（HorizontalPodAutoscaler）弹性伸缩配置
+#
+# 前置条件：metrics-server 正常运行（K3s 已内置）
+# 验证命令：kubectl top nodes && kubectl top pods -n production
+#
+# ⚠️ deployment 必须配置 resources.requests，HPA 才能计算使用率百分比
+#    未配置 requests 时 HPA 的 TARGETS 列会显示 <unknown>
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# 后端 HPA
+# 当前 minReplicas=1：因为 MQTT 固定 client ID 多副本会互踢，待修复后改为 2
+# 修复步骤见 deployment-backend.yaml 中的副本数说明注释
+# ----------------------------------------------------------------------------
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: java-backend-hpa
+  namespace: production
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: java-backend
+
+  minReplicas: 1   # MQTT 修复后改为 2
+  maxReplicas: 4
+
+  metrics:
+    # CPU 使用率超过 70% 触发扩容
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+    # 内存使用率超过 80% 触发扩容
+    # ⚠️ 内存不像 CPU 可以动态压缩，建议阈值设低一些提前扩容
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+
+  behavior:
+    scaleUp:
+      # 扩容冷静期：60s 内观察到持续高负载才扩容，避免瞬时毛刺触发无效扩容
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1          # 每次最多扩 1 个 Pod，缓慢扩容防止过度
+          periodSeconds: 60
+
+    scaleDown:
+      # 缩容冷静期：5 分钟持续低负载才缩容，避免流量恢复时又立刻扩回去
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1          # 每次最多缩 1 个 Pod，缓慢缩容更安全
+          periodSeconds: 120
+
+---
+# ----------------------------------------------------------------------------
+# 前端 HPA
+# 前端无状态，可随流量自由扩缩，minReplicas=2 保障高可用
+# ----------------------------------------------------------------------------
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: frontend-hpa
+  namespace: production
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: frontend
+
+  minReplicas: 2
+  maxReplicas: 6
+
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30    # 前端扩容响应更快，冷静期更短
+      policies:
+        - type: Pods
+          value: 2                      # 流量突增时允许一次扩 2 个
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+
+---
+# ============================================================================
+# PodDisruptionBudget（PDB）
+#
+# 作用：执行 kubectl drain（节点维护/升级）时，K8s 遵守 PDB 约束，
+#       保证最少有 minAvailable 个 Pod 持续可用，不会把所有 Pod 同时驱逐
+#
+# 验证：kubectl get pdb -n production
+# ============================================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: java-backend-pdb
+  namespace: production
+spec:
+  minAvailable: 1     # 节点维护期间后端至少保留 1 个 Pod
+  selector:
+    matchLabels:
+      app: java-backend
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: frontend-pdb
+  namespace: production
+spec:
+  minAvailable: 1     # 节点维护期间前端至少保留 1 个 Pod
+  selector:
+    matchLabels:
+      app: frontend

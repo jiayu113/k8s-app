@@ -1,0 +1,181 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: java-backend
+  namespace: production
+  labels:
+    app: java-backend
+spec:
+  # -------------------------------------------------------------------------
+  # 副本数说明：
+  # 当前设为 1，原因是应用使用固定 MQTT client ID，多副本时 Pod 互相踢掉连接
+  # 导致反复 CrashLoop。
+  #
+  # 修复方案（改为 2 后需同步修改 Java 代码）：
+  # 1. 在 env 中已注入 POD_IP 环境变量（见下方）
+  # 2. 修改 MQTTConfig.java，将 POD_IP 拼入 client ID：
+  #      String podIp = System.getenv("POD_IP").replace(".", "_");
+  #      String clientId = "business_mqtt_" + podIp;
+  # 3. 修复后将 replicas 改为 2，后端即可真正实现高可用零停机
+  # -------------------------------------------------------------------------
+  replicas: 1
+
+  # 只保留 5 个历史版本，节省 etcd 空间（默认 10 个）
+  revisionHistoryLimit: 5
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1         # 更新时最多额外起 1 个新 Pod
+      maxUnavailable: 0   # 更新期间始终保持所有副本可用（零停机关键配置）
+
+  selector:
+    matchLabels:
+      app: java-backend
+
+  template:
+    metadata:
+      labels:
+        app: java-backend
+    spec:
+      # -----------------------------------------------------------------------
+      # ACR 私有镜像拉取凭证
+      # 缺少此配置会导致 ImagePullBackOff，用以下命令创建：
+      #   kubectl create secret docker-registry acr-secret \
+      #     --docker-server=<YOUR_ACR_REGISTRY> \
+      #     --docker-username=<YOUR_ACR_USERNAME> \
+      #     --docker-password=YOUR_PASSWORD \
+      #     -n production
+      # -----------------------------------------------------------------------
+      imagePullSecrets:
+        - name: acr-secret
+
+      # 给 JVM 足够时间处理完进行中的请求再退出
+      terminationGracePeriodSeconds: 30
+
+      containers:
+        - name: app
+          image: <YOUR_ACR_REGISTRY>/<YOUR_ACR_NAMESPACE>/java-backend:v1.0.0
+          imagePullPolicy: Always
+          ports:
+            # ⚠️ 实际运行端口是 8088，不是原始 yaml 中的 19002
+            # 端口写错会导致 service targetPort 不匹配，前端请求返回 502
+            - containerPort: 8088
+              name: http
+
+          env:
+            # Jasypt 解密主密钥，从 Secret 注入，不硬编码在 yaml 里
+            - name: JASYPT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secret
+                  key: JASYPT_PASSWORD
+
+            # 注入 Pod IP，供应用层拼接唯一 MQTT client ID 使用
+            # 修复 MQTT 多副本冲突问题的前置条件
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+
+            # JVM 启动参数
+            # ⚠️ -Xmx 必须低于 resources.limits.memory 的 75%，留出 Metaspace 和堆外内存空间
+            # 否则 JVM 申请内存超出 limits 会被 K8s 直接 OOMKilled
+            # 当前服务器 1.6G 内存：-Xmx512m（JVM 堆）+ ~200m（Metaspace）≈ 640m = limits
+            # 升级到 4G 服务器后可改为：-Xms1g -Xmx1g
+            - name: JVM_OPTS
+              value: "-Xms256m -Xmx512m -XX:+UseZGC -XX:MaxMetaspaceSize=256m
+                      -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/var/logs/heapdump"
+
+          resources:
+            # requests：K8s 调度时保证节点有这么多资源才分配 Pod
+            # limits：容器实际使用超过此值会被 OOMKilled（内存）或限速（CPU）
+            # ⚠️ requests 设置过高会导致 Pod Pending（节点无法满足调度条件）
+            requests:
+              memory: "384Mi"
+              cpu: "200m"
+            limits:
+              memory: "640Mi"
+              cpu: "1000m"
+
+          volumeMounts:
+            # application-prod.yml 配置文件，从 ConfigMap 挂载
+            - name: app-config
+              mountPath: /app/config
+              readOnly: true
+
+            # 微信支付证书，从 Secret 挂载
+            # 对应 configmap 中 wx.privateKeyPath / privateCertPath / publicKeyPath
+            - name: wechat-cert
+              mountPath: /opt/server/cert
+              readOnly: true
+
+            # 用户上传图片持久化目录，使用 PVC 保证 Pod 重启后数据不丢失
+            - name: images-storage
+              mountPath: /var/images
+
+          # -----------------------------------------------------------------------
+          # 健康探针说明：
+          # 当前使用 TCP 探针而非 HTTP 探针，原因：
+          #   Spring Security 对 /est/actuator/health 返回 401，HTTP 探针无法通过
+          #
+          # 改用 HTTP 探针的前置条件（更推荐，能感知应用逻辑是否真正健康）：
+          #   在 SecurityConfig.java 中放行：
+          #     http.authorizeHttpRequests(auth -> auth
+          #         .requestMatchers("/est/actuator/health/**").permitAll()
+          #         .anyRequest().authenticated()
+          #     );
+          #   然后将探针改为：
+          #     httpGet:
+          #       path: /est/actuator/health/readiness
+          #       port: 8088
+          # -----------------------------------------------------------------------
+
+          # 就绪探针：通过后 Pod 才加入 Service 负载均衡，开始接收流量
+          readinessProbe:
+            tcpSocket:
+              port: 8088
+            initialDelaySeconds: 60   # Spring Boot 冷启动约 20~30s，60s 留有余量
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3       # 连续失败 3 次（30s）才标记为不可用
+
+          # 存活探针：失败后 K8s 自动重启容器
+          # initialDelaySeconds 比 readiness 更长，避免应用启动期间被误杀
+          livenessProbe:
+            tcpSocket:
+              port: 8088
+            initialDelaySeconds: 120
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 5       # 宽松一些，避免 MQTT 短暂抖动触发误重启
+
+          # 优雅停机：
+          # preStop 先等 15s，让 Traefik/Nginx 将流量从该 Pod 摘除
+          # 再加上 terminationGracePeriodSeconds=30s，JVM 共有 15s 处理剩余请求
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 15"]
+
+      volumes:
+        - name: app-config
+          configMap:
+            name: app-config
+            items:
+              - key: application-prod.yml
+                path: application-prod.yml
+
+        - name: wechat-cert
+          # ⚠️ 必须用命令创建，不要写进 secret.yaml（证书换行符格式易损坏）：
+          #   kubectl create secret generic wechat-cert \
+          #     --from-file=apiclient_key.pem=/opt/server/cert/apiclient_key.pem \
+          #     --from-file=apiclient_cert.pem=/opt/server/cert/apiclient_cert.pem \
+          #     --from-file=pub_key.pem=/opt/server/cert/pub_key.pem \
+          #     -n production
+          secret:
+            secretName: wechat-cert
+
+        - name: images-storage
+          persistentVolumeClaim:
+            claimName: images-pvc

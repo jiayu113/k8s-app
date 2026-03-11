@@ -1,0 +1,28 @@
+FROM eclipse-temurin:21-jre-alpine
+
+WORKDIR /app
+
+# 创建运行时所需目录
+RUN mkdir -p /var/logs/heapdump \
+    && mkdir -p /var/images \
+    && mkdir -p /opt/server/cert
+
+COPY app-0.0.1-SNAPSHOT.jar app.jar
+
+# ⚠️ 修正点：端口从 19002 改为 8088（与 application-prod.yml 中 server.port 一致）
+EXPOSE 8088
+
+# JVM 默认启动参数，可被 K8s deployment 中的 JVM_OPTS 环境变量覆盖
+# ⚠️ 修正点：-Xms1g -Xmx1g + Metaspace 512m ≈ 1.5G，1.6G 服务器会直接 OOMKilled
+# 当前设为适配 1.6G 服务器的安全值：
+#   -Xmx512m（堆）+ MaxMetaspace 256m + 堆外内存 ≈ 640m（与 K8s limits 对齐）
+# 升级到 4G 服务器后可改为：-Xms1g -Xmx1g -XX:MaxMetaspaceSize=512m
+ENV JVM_OPTS="-Xms256m -Xmx512m \
+    -XX:+UseZGC \
+    -XX:MaxMetaspaceSize=256m \
+    -XX:+HeapDumpOnOutOfMemoryError \
+    -XX:HeapDumpPath=/var/logs/heapdump"
+
+# 使用 exec 形式启动，确保 JVM 进程是 PID 1，能正确接收 SIGTERM 实现优雅停机
+# application-prod.yml 由 K8s ConfigMap 挂载到 /app/config/，此处指定加载路径
+ENTRYPOINT ["sh", "-c", "exec java $JVM_OPTS -jar app.jar --spring.config.additional-location=file:/app/config/application-prod.yml"]
